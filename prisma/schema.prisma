@@ -1,0 +1,1203 @@
+// ============================================================
+// NEXUS — Centro de mando para equipos de humanos y agentes de IA
+// Esquema completo (sección 8 del prompt maestro).
+//
+// Convenciones (ver docs/DECISIONS.md):
+// - SQLite: sin `enum`; los valores permitidos se documentan como comentarios.
+// - Sin tipos primitivos de lista: los JSON se guardan como String (serializado).
+// - FK con cascade solo en entidades núcleo; referencias de auditoría como String.
+// - Cambios después de la Fase 0: solo aditivos. Nunca --accept-data-loss.
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// IDENTIDAD
+// ============================================================
+
+/// Operadores humanos. Los agentes de IA viven en `Agent`.
+/// role: admin | editor | viewer
+model User {
+  id           String    @id @default(cuid())
+  email        String?   @unique
+  name         String
+  passwordHash String? // argon2id (FASE 1)
+  role         String    @default("editor")
+  avatarColor  String    @default("blue")
+  isDemo       Boolean   @default(false)
+  lastSeenAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  sessions       Session[]
+  accessTokens   AccessToken[]
+  projectMembers ProjectMember[]
+  notifications  Notification[]
+  notificationPrefs NotificationPreference[]
+  webauthnCredentials WebAuthnCredential[]
+}
+
+/// Agentes de IA y entidades operativas.
+/// type: virtual_api | virtual_cli | external_mcp | browser | admin
+/// status: working | awaiting_approval | online | idle | error | disconnected
+model Agent {
+  id           String    @id @default(cuid())
+  name         String
+  type         String    @default("virtual_api")
+  provider     String    @default("integrated")
+  model        String?
+  systemPrompt String?
+  memory       String? // JSON serializado (memoria persistente)
+  status       String    @default("idle")
+  color        String    @default("blue") // blue|orange|emerald|rose|cyan|indigo
+  description  String?
+  isDemo       Boolean   @default(false)
+  lastActiveAt DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  policy         AgentPolicy?
+  skills         AgentSkill[]
+  runs           Run[]
+  gatewayUsage   GatewayUsage[]
+  credentials    AgentCredential[]
+  mcpGrants      AgentMcpGrant[]
+  swarmRoles     SwarmRole[]
+  projectMembers ProjectMember[]
+
+  @@index([status])
+  @@index([isDemo])
+}
+
+/// Sesiones de usuario (cookie HttpOnly en FASE 1).
+model Session {
+  id         String    @id @default(cuid())
+  userId     String
+  tokenHash  String    @unique
+  userAgent  String?
+  ip         String?
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// Tokens de acceso personal (PAT) para agentes externos y /v1.
+model AccessToken {
+  id         String    @id @default(cuid())
+  userId     String
+  name       String
+  prefix     String // p.ej. "nx_ab12" (para mostrar)
+  tokenHash  String    @unique // SHA-256
+  scopes     String    @default("[]") // JSON: ["projects:read", ...]
+  projectId  String? // alcance de proyecto opcional
+  expiresAt  DateTime?
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  createdById String?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// Códigos de invitación NX-XXXX-XXXX-XXXX.
+/// status: active | used | expired | revoked
+/// permissions: viewer | editor | admin
+model InvitationCode {
+  id          String    @id @default(cuid())
+  codeHash    String    @unique // SHA-256 del código en claro
+  prefix      String // "NX-1234" para reconocerlo
+  permissions String    @default("viewer")
+  projectId   String?
+  maxUses     Int       @default(1)
+  usedCount   Int       @default(0)
+  status      String    @default("active")
+  expiresAt   DateTime?
+  note        String?
+  createdById String?
+  usedById    String?
+  usedAt      DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([status])
+}
+
+/// Solicitudes de unión de un agente/humano a un proyecto.
+/// status: pending | approved | approved_as_admin | rejected
+model JoinRequest {
+  id            String    @id @default(cuid())
+  projectId     String?
+  requesterName String
+  requesterType String    @default("agent") // agent | user
+  message       String?
+  status        String    @default("pending")
+  resolvedById  String?
+  resolvedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([status])
+}
+
+/// Claves de proveedores cifradas (AES-256-GCM con NEXUS_MASTER_KEY).
+/// status: unknown | ok | error
+model AgentCredential {
+  id           String    @id @default(cuid())
+  agentId      String?
+  provider     String
+  label        String?
+  encryptedKey String // base64 (cifrado)
+  iv           String // base64
+  tag          String // base64 (GCM tag)
+  lastTestedAt DateTime?
+  status       String    @default("unknown")
+  errorDetail  String?
+  createdById  String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  agent Agent? @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  @@index([provider])
+}
+
+// ============================================================
+// PROYECTO
+// ============================================================
+
+/// status: active | archived
+model Project {
+  id          String    @id @default(cuid())
+  name        String
+  description String?
+  color       String    @default("blue")
+  status      String    @default("active")
+  settings    String    @default("{}") // JSON: { chatEnabled, terminalEnabled }
+  isDemo      Boolean   @default(false)
+  createdById String?
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  members       ProjectMember[]
+  folders       Folder[]
+  files         File[]
+  tasks         Task[]
+  runs          Run[]
+  proposals     Proposal[]
+  activities    Activity[]
+  chatMessages  ChatMessage[]
+  goals         Goal[]
+  notifications Notification[]
+  knowledge     ProjectKnowledge[]
+  sources       ProjectSource[]
+  shareLinks    ShareLink[]
+  meetings      Meeting[]
+  decks         Deck[]
+  trashItems    TrashItem[]
+  workflows     Workflow[]
+  swarms        Swarm[]
+  manualSections ManualSection[]
+  manualContents  ManualContent[]
+
+  @@index([status])
+  @@index([isDemo])
+}
+
+/// role: admin | editor | viewer | agent
+model ProjectMember {
+  id          String   @id @default(cuid())
+  projectId   String
+  userId      String?
+  agentId     String?
+  role        String   @default("viewer")
+  addedById   String?
+  createdAt   DateTime @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user    User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agent   Agent?  @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+  @@index([userId])
+  @@index([agentId])
+}
+
+/// Base de conocimiento del proyecto: reglas, decisiones, hechos.
+/// kind: rule | decision | fact
+model ProjectKnowledge {
+  id         String   @id @default(cuid())
+  projectId  String
+  kind       String   @default("fact")
+  title      String
+  content    String
+  sourceType String? // file | meeting | manual | chat
+  sourceId   String?
+  createdById String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+}
+
+/// Fuentes indexadas del Estudio.
+/// kind: file | url | text | meeting
+/// status: pending | indexing | indexed | error
+model ProjectSource {
+  id         String   @id @default(cuid())
+  projectId  String
+  kind       String
+  title      String
+  url        String?
+  content    String?
+  status     String   @default("pending")
+  chunkCount Int      @default(0)
+  meta       String? // JSON
+  createdById String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  project Project               @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  chunks  ProjectSourceChunk[]
+
+  @@index([projectId])
+}
+
+model ProjectSourceChunk {
+  id        String   @id @default(cuid())
+  sourceId  String
+  projectId String
+  seq       Int
+  content   String
+  meta      String? // JSON
+  createdAt DateTime @default(now())
+
+  source ProjectSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@index([sourceId])
+  @@index([projectId])
+}
+
+/// Enlaces de compartir de solo lectura.
+model ShareLink {
+  id           String    @id @default(cuid())
+  projectId    String
+  resourceType String    @default("project")
+  resourceId   String?
+  tokenHash    String    @unique
+  prefix       String
+  permissions  String    @default("read")
+  expiresAt    DateTime?
+  revokedAt    DateTime?
+  createdById  String?
+  createdAt    DateTime  @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+}
+
+// ============================================================
+// ARCHIVOS
+// ============================================================
+
+model Folder {
+  id          String   @id @default(cuid())
+  projectId   String
+  parentId    String?
+  name        String
+  path        String // ruta completa "src/lib"
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  project  Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parent   Folder?  @relation("FolderTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children Folder[] @relation("FolderTree")
+  files    File[]
+
+  @@index([projectId])
+  @@index([parentId])
+}
+
+/// mime por extensión; .md/.rem → markdown.
+model File {
+  id          String   @id @default(cuid())
+  projectId   String
+  folderId    String?
+  name        String
+  path        String // ruta completa con nombre "src/lib/auth.ts"
+  mime        String   @default("text/plain")
+  language    String   @default("plaintext")
+  size        Int      @default(0)
+  content     String   @default("") // contenido plano (búsqueda, exportación, papelera)
+  currentVersion Int    @default(1)
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  project    Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  folder     Folder?          @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  versions   FileVersion[]
+  crdt       FileCrdt?
+  proposals  Proposal[]
+  codeComments CodeComment[]
+  attributions LineAttribution[]
+
+  @@unique([projectId, path])
+  @@index([projectId])
+}
+
+/// Versiones inmutables; restaurar crea una versión nueva.
+/// origin: human | agent | run | restore
+model FileVersion {
+  id        String   @id @default(cuid())
+  fileId    String
+  projectId String
+  version   Int
+  content   String
+  size      Int      @default(0)
+  origin    String   @default("human")
+  actorId   String? // User.id o Agent.id (referencia sin FK, historial inmutable)
+  actorName String?
+  runId     String?
+  message   String?
+  createdAt DateTime @default(now())
+
+  file File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@unique([fileId, version])
+  @@index([fileId])
+  @@index([projectId])
+  @@index([createdAt])
+}
+
+/// Estado CRDT (Yjs) del documento para edición colaborativa (Fase 2).
+model FileCrdt {
+  fileId    String   @id
+  projectId String
+  state     Bytes
+  updatedAt DateTime @updatedAt
+
+  file File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+}
+
+/// Papelera: borrado suave con payload completo para restaurar.
+model TrashItem {
+  id          String   @id @default(cuid())
+  projectId   String
+  itemType    String // folder | file
+  itemId      String
+  name        String
+  path        String
+  payload     String // JSON con contenido/estructura para restaurar
+  expiresAt   DateTime // createdAt + 30 días
+  restoredAt  DateTime?
+  deletedById String?
+  createdAt   DateTime @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+  @@index([expiresAt])
+}
+
+/// Autoría por línea (blame): humano/agente, run, fecha.
+model LineAttribution {
+  id        String   @id @default(cuid())
+  fileId    String
+  projectId String
+  lineStart Int
+  lineEnd   Int
+  actorType String // human | agent
+  actorId   String?
+  actorName String?
+  color     String   @default("blue")
+  runId     String?
+  version   Int
+  createdAt DateTime @default(now())
+
+  file File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([fileId])
+  @@index([projectId])
+}
+
+// ============================================================
+// EQUIPO
+// ============================================================
+
+/// Chat de equipo por proyecto (hilos con parentId).
+model ChatMessage {
+  id          String    @id @default(cuid())
+  projectId   String
+  parentId    String?
+  authorType  String    @default("user") // user | agent | system
+  authorId    String?
+  authorName  String
+  authorColor String    @default("blue")
+  content     String
+  mentions    String    @default("[]") // JSON
+  attachments String    @default("[]") // JSON
+  reactions   String    @default("{}") // JSON: { "👍": ["userId"] }
+  pinned      Boolean   @default(false)
+  isDemo      Boolean   @default(false)
+  editedAt    DateTime?
+  deletedAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+  @@index([createdAt])
+}
+
+/// status: backlog | pending | in_progress | review | done
+/// priority: low | medium | high | critical
+model Task {
+  id           String    @id @default(cuid())
+  projectId    String
+  parentId     String?
+  title        String
+  description  String?
+  status       String    @default("pending")
+  priority     String    @default("medium")
+  assigneeType String? // user | agent
+  assigneeId   String?
+  assigneeName String?
+  dueAt        DateTime?
+  position     Float     @default(0)
+  labels       String    @default("[]") // JSON
+  blockedById  String?
+  isDemo       Boolean   @default(false)
+  createdById  String?
+  completedAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  project  Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  comments TaskComment[]
+
+  @@index([projectId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model TaskComment {
+  id         String   @id @default(cuid())
+  taskId     String
+  projectId  String
+  authorType String   @default("user")
+  authorId   String?
+  authorName String
+  content    String
+  createdAt  DateTime @default(now())
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+}
+
+/// status: active | paused | completed
+model Goal {
+  id          String    @id @default(cuid())
+  projectId   String
+  title       String
+  description String?
+  status      String    @default("active")
+  progress    Int       @default(0) // 0..100
+  dueAt       DateTime?
+  createdById String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+}
+
+/// Comentarios de código por línea; kind: comment | suggestion
+/// status: open | resolved
+model CodeComment {
+  id            String    @id @default(cuid())
+  fileId        String
+  projectId     String
+  line          Int
+  endLine       Int?
+  kind          String    @default("comment")
+  body          String
+  suggestion    String?
+  status        String    @default("open")
+  authorType    String    @default("user")
+  authorId      String?
+  authorName    String
+  resolvedById  String?
+  resolvedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  file File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([fileId])
+  @@index([projectId])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  projectId String?
+  type      String // task_assigned | mention | approval_required | run_completed | ...
+  title     String
+  body      String?
+  link      String? // hash interno, ej. "#/ejecuciones"
+  data      String? // JSON
+  readAt    DateTime?
+  isDemo    Boolean   @default(false)
+  createdAt DateTime  @default(now())
+
+  user    User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([createdAt])
+}
+
+/// Preferencias de notificación por usuario y tipo (FASE 3 A6).
+/// summaryMode: instant | daily  — quiet hours stored as hours 0..23.
+model NotificationPreference {
+  id          String   @id @default(cuid())
+  userId      String
+  type        String // task_assigned | mention | goal_completed | run_finished | approval_required | proposal_created
+  enabled     Boolean  @default(true)
+  summaryMode Boolean  @default(false) // true → no toast en vivo, solo bandeja
+  quietFrom   Int? // hora inicio silencio (0..23)
+  quietTo     Int? // hora fin silencio (0..23)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, type])
+}
+
+/// Coordinación (reuniones operativas entre humanos y agentes).
+/// status: scheduled | live | ended
+model Coordination {
+  id          String    @id @default(cuid())
+  projectId   String?
+  title       String
+  topic       String?
+  status      String    @default("scheduled")
+  startedAt   DateTime?
+  endedAt     DateTime?
+  createdById String?
+  createdAt   DateTime  @default(now())
+
+  participants CoordinationParticipant[]
+
+  @@index([projectId])
+}
+
+model CoordinationParticipant {
+  id              String    @id @default(cuid())
+  coordinationId  String
+  participantType String // user | agent
+  participantId   String
+  participantName String
+  joinedAt        DateTime  @default(now())
+  leftAt          DateTime?
+
+  coordination Coordination @relation(fields: [coordinationId], references: [id], onDelete: Cascade)
+
+  @@index([coordinationId])
+}
+
+// ============================================================
+// EJECUCIÓN
+// ============================================================
+
+/// status: queued | running | awaiting_approval | succeeded | failed | cancelled | timeout
+/// priority: low | normal | high
+model Run {
+  id           String    @id @default(cuid())
+  projectId    String
+  agentId      String
+  taskId       String?
+  prompt       String
+  /// manual | chat | copilot — how the run was created (FASE 6, additive)
+  source       String    @default("manual")
+  status       String    @default("queued")
+  priority     String    @default("normal")
+  tokensIn     Int       @default(0)
+  tokensOut    Int       @default(0)
+  costUsd      Float     @default(0)
+  budgetUsd    Float?
+  maxSteps     Int       @default(25)
+  currentStep  Int       @default(0)
+  errorDetail  String?
+  startedAt    DateTime?
+  endedAt      DateTime?
+  isDemo       Boolean   @default(false)
+  createdById  String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  project   Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  agent     Agent     @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  steps     RunStep[]
+  checkpoints Checkpoint[]
+  proposals Proposal[]
+
+  @@index([projectId])
+  @@index([agentId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+/// kind: thought | tool | message | approval | error
+/// status: pending | ok | error | blocked
+model RunStep {
+  id         String   @id @default(cuid())
+  runId      String
+  projectId  String
+  seq        Int
+  kind       String   @default("thought")
+  tool       String?
+  input      String?
+  output     String?
+  tokens     Int      @default(0)
+  durationMs Int      @default(0)
+  status     String   @default("ok")
+  createdAt  DateTime @default(now())
+
+  run Run @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, seq])
+  @@index([runId])
+  @@index([status])
+}
+
+/// Snapshot de archivos antes de cada Run; permite "Deshacer ejecución".
+model Checkpoint {
+  id        String   @id @default(cuid())
+  runId     String
+  projectId String
+  label     String
+  snapshot  String // JSON: [{ fileId, version, content }]
+  createdAt DateTime @default(now())
+
+  run Run @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId])
+  @@index([projectId])
+}
+
+/// Propuestas de cambio como diff.
+/// source: copilot | run | inline | mcp
+/// status: pending | approved | rejected | applied | dismissed
+model Proposal {
+  id          String    @id @default(cuid())
+  projectId   String
+  fileId      String?
+  runId       String?
+  authorType  String    @default("agent") // agent | user | copilot
+  authorId    String?
+  authorName  String
+  source      String    @default("run")
+  baseVersion Int?
+  diff        String
+  summary     String?
+  status      String    @default("pending")
+  appliedAt   DateTime?
+  resolvedById String?
+  resolvedAt  DateTime?
+  isDemo      Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  file    File?   @relation(fields: [fileId], references: [id], onDelete: SetNull)
+  run     Run?    @relation(fields: [runId], references: [id], onDelete: SetNull)
+
+  @@index([projectId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+/// Política por agente. mode: direct | propose | readonly
+model AgentPolicy {
+  id               String   @id @default(cuid())
+  agentId          String   @unique
+  mode             String   @default("propose")
+  toolRules        String   @default("{}") // JSON: { "run_command": "always|ask|never", ... }
+  pathRules        String   @default("{}") // JSON: { allow: ["src/**"], deny: [".env"] }
+  commandAllowlist String   @default("[]") // JSON: ["npm","git",...]
+  maxCostPerRun    Float?
+  maxCostPerDay    Float?
+  updatedAt        DateTime @updatedAt
+
+  agent Agent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+}
+
+/// Skill: paquete declarativo de herramientas.
+/// source: builtin | mcp | custom
+model Skill {
+  id                 String   @id @default(cuid())
+  key                String   @unique
+  name               String
+  description        String?
+  tools              String   @default("[]") // JSON
+  requiredPermissions String  @default("[]") // JSON
+  source             String   @default("builtin")
+  version            String   @default("1.0.0")
+  enabled            Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  agents AgentSkill[]
+}
+
+/// status: installed | pending_approval | disabled
+model AgentSkill {
+  id            String    @id @default(cuid())
+  agentId       String
+  skillId       String
+  status        String    @default("pending_approval")
+  installedById String?
+  installedAt   DateTime?
+
+  agent Agent @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  skill Skill @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@unique([agentId, skillId])
+}
+
+/// Servidores MCP externos registrados. status: unverified | ok | error
+model McpServer {
+  id           String    @id @default(cuid())
+  name         String
+  url          String
+  tokenHash    String?
+  status       String    @default("unverified")
+  lastTestedAt DateTime?
+  createdById  String?
+  createdAt    DateTime  @default(now())
+
+  grants AgentMcpGrant[]
+}
+
+model AgentMcpGrant {
+  id          String   @id @default(cuid())
+  agentId     String
+  mcpServerId String?
+  tools       String   @default("[]") // JSON
+  grantedById String?
+  createdAt   DateTime @default(now())
+
+  agent     Agent      @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  mcpServer McpServer? @relation(fields: [mcpServerId], references: [id], onDelete: SetNull)
+
+  @@index([agentId])
+}
+
+/// Enjambres (swarms).
+model Swarm {
+  id          String   @id @default(cuid())
+  projectId   String?
+  name        String
+  description String?
+  strategy    String   @default("sequential") // sequential | parallel | debate
+  createdAt   DateTime @default(now())
+
+  project Project?     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  roles   SwarmRole[]
+
+  @@index([projectId])
+}
+
+model SwarmRole {
+  id           String   @id @default(cuid())
+  swarmId      String
+  agentId      String?
+  name         String
+  instructions String?
+  position     Int      @default(0)
+
+  swarm Swarm  @relation(fields: [swarmId], references: [id], onDelete: Cascade)
+  agent Agent? @relation(fields: [agentId], references: [id], onDelete: SetNull)
+
+  @@index([swarmId])
+}
+
+/// Workflows declarativos.
+model Workflow {
+  id          String   @id @default(cuid())
+  projectId   String?
+  name        String
+  description String?
+  definition  String   @default("{}") // JSON (pasos, triggers)
+  enabled     Boolean  @default(true)
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  project Project?      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  runs    WorkflowRun[]
+
+  @@index([projectId])
+}
+
+/// status: queued | running | succeeded | failed | cancelled
+model WorkflowRun {
+  id         String    @id @default(cuid())
+  workflowId String
+  projectId  String?
+  status     String    @default("queued")
+  input      String? // JSON
+  output     String? // JSON
+  startedAt  DateTime?
+  endedAt    DateTime?
+  createdAt  DateTime  @default(now())
+
+  workflow Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+  @@index([workflowId])
+}
+
+// ============================================================
+// MODELOS (pasarela)
+// ============================================================
+
+/// policy: calidad | rapidez | costo | gratis_primero | cadena
+model GatewayRoute {
+  id          String   @id @default(cuid())
+  name        String
+  policy      String   @default("cadena")
+  chain       String   @default("[]") // JSON: [{ provider, model }, ...]
+  agentId     String? // ruta específica por agente
+  isDefault   Boolean  @default(false)
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  usage GatewayUsage[]
+
+  @@index([agentId])
+}
+
+/// Registro real de uso de la pasarela (fuente de verdad de costos).
+model GatewayUsage {
+  id         String   @id @default(cuid())
+  routeId    String?
+  projectId  String?
+  agentId    String?
+  runId      String?
+  provider   String
+  model      String
+  tokensIn   Int      @default(0)
+  tokensOut  Int      @default(0)
+  costUsd    Float    @default(0)
+  latencyMs  Int      @default(0)
+  success    Boolean  @default(true)
+  errorCode  String?
+  source     String? // FASE 5: copilot | v1 | gateway_test | run (origen del uso)
+  isDemo     Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  route GatewayRoute? @relation(fields: [routeId], references: [id], onDelete: SetNull)
+  agent Agent?        @relation(fields: [agentId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([agentId])
+  @@index([provider])
+  @@index([isDemo])
+}
+
+/// Tabla de precios editable (USD por millón de tokens).
+model PriceTable {
+  id            String   @id @default(cuid())
+  provider      String
+  model         String
+  inputPerMTok  Float
+  outputPerMTok Float
+  updatedAt     DateTime @updatedAt
+
+  @@unique([provider, model])
+}
+
+/// Credenciales WebAuthn ("llaves de seguridad" / passkeys) para iniciar sesión
+/// sin contraseña. deviceType: singleDevice | multiDevice
+model WebAuthnCredential {
+  id           String    @id @default(cuid())
+  userId       String
+  credentialId String    @unique // base64url del credential ID
+  publicKey    String // base64url de la clave pública COSE
+  counter      Int       @default(0)
+  transports   String    @default("[]") // JSON: ["internal", "hybrid", ...]
+  deviceType   String    @default("singleDevice")
+  backedUp     Boolean   @default(false)
+  rpId         String // dominio al que quedó ligada la credencial
+  label        String?
+  createdAt    DateTime  @default(now())
+  lastUsedAt   DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ============================================================
+// COPILOTO
+// ============================================================
+
+model CopilotConversation {
+  id            String   @id @default(cuid())
+  projectId     String?
+  title         String   @default("Nueva conversación")
+  agentId       String?
+  model         String?
+  routeId       String? // FASE 5: ruta de la pasarela preferida para esta conversación
+  memory        String? // FASE 5: memoria opcional editable (texto libre)
+  memoryEnabled Boolean  @default(false) // FASE 5: interruptor "usar memoria"
+  pinned        Boolean  @default(false)
+  archived      Boolean  @default(false)
+  createdById   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  messages CopilotMessage[]
+  signals  CopilotSignal[]
+
+  @@index([projectId])
+  @@index([updatedAt])
+}
+
+/// role: user | assistant | system | tool
+model CopilotMessage {
+  id             String    @id @default(cuid())
+  conversationId String
+  parentId       String? // ramas al editar y reejecutar
+  role           String
+  content        String
+  data           String? // JSON: pasos, herramientas, UI generativa
+  model          String?
+  tokensIn       Int       @default(0)
+  tokensOut      Int       @default(0)
+  feedback       String    @default("none") // up | down | none
+  createdById    String? // FASE 5: autor real (atribución y auditoría)
+  editedAt       DateTime?
+  createdAt      DateTime  @default(now())
+
+  conversation CopilotConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+  @@index([createdAt])
+}
+
+/// Señales de aprendizaje por uso (revisión humana, nunca automático).
+/// kind: thumb | edit_proposal | retry | accept | reject
+model CopilotSignal {
+  id             String   @id @default(cuid())
+  conversationId String?
+  messageId      String?
+  kind           String
+  payload        String? // JSON
+  reviewed       Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  conversation CopilotConversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  @@index([reviewed])
+}
+
+// ============================================================
+// ESTUDIO
+// ============================================================
+
+/// source: pasted | audio | browser
+/// status: raw | processing | summarized | error
+model Meeting {
+  id          String   @id @default(cuid())
+  projectId   String?
+  title       String
+  source      String   @default("pasted")
+  transcript  String
+  status      String   @default("raw")
+  summary     String? // JSON: { keyPoints, decisions, actions }
+  consentById String? // consentimiento de grabación registrado
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  project  Project?         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  speakers MeetingSpeaker[]
+
+  @@index([projectId])
+}
+
+model MeetingSpeaker {
+  id        String   @id @default(cuid())
+  meetingId String
+  label     String // "Hablante 1"
+  name      String?
+  segments  String? // JSON
+
+  meeting Meeting @relation(fields: [meetingId], references: [id], onDelete: Cascade)
+
+  @@index([meetingId])
+}
+
+/// Presentaciones generadas (Fase 8, opcional).
+model Deck {
+  id           String   @id @default(cuid())
+  projectId    String?
+  sourceFileId String?
+  title        String
+  slides       String   @default("[]") // JSON
+  format       String   @default("pptx")
+  filePath     String?
+  createdById  String?
+  createdAt    DateTime @default(now())
+
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+// ============================================================
+// SISTEMA
+// ============================================================
+
+/// Feed de actividad en vivo (Centro de Mando).
+/// actorType: user | agent | system
+model Activity {
+  id          String   @id @default(cuid())
+  projectId   String?
+  actorType   String   @default("system")
+  actorId     String?
+  actorName   String
+  actorColor  String   @default("blue")
+  action      String // file_edited | task_completed | run_finished | ...
+  targetType  String?
+  targetId    String?
+  targetLabel String?
+  meta        String? // JSON
+  isDemo      Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId])
+  @@index([createdAt])
+  @@index([isDemo])
+}
+
+/// Auditoría inmutable de acciones privilegiadas (append-only).
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorType String   @default("user")
+  actorId   String?
+  actorName String?
+  action    String
+  detail    String? // JSON
+  ip        String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+/// Eventos técnicos del sistema. level: info | warn | error
+model SystemEvent {
+  id        String   @id @default(cuid())
+  service   String
+  level     String   @default("info")
+  message   String
+  detail    String? // JSON
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([service])
+}
+
+/// Ajustes globales: fila única con JSON.
+model SystemSettings {
+  id        String   @id @default("singleton")
+  data      String   @default("{}") // JSON
+  updatedAt DateTime @updatedAt
+}
+
+model ManualSection {
+  id        String   @id @default(cuid())
+  projectId String?
+  title     String
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  project  Project?       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  contents ManualContent[]
+
+  @@index([projectId])
+}
+
+model ManualContent {
+  id        String   @id @default(cuid())
+  sectionId String
+  projectId String?
+  title     String
+  content   String
+  position  Int      @default(0)
+  createdById String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  section ManualSection @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  project Project?      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([sectionId])
+}
+
+/// events JSON: ["run.completed","task.changed",...]
+model Webhook {
+  id         String   @id @default(cuid())
+  name       String
+  url        String
+  secretHash String?
+  events     String   @default("[]") // JSON
+  enabled    Boolean  @default(true)
+  createdById String?
+  createdAt  DateTime @default(now())
+
+  deliveries WebhookDelivery[]
+
+  @@index([enabled])
+}
+
+/// status: pending | success | failed
+model WebhookDelivery {
+  id            String    @id @default(cuid())
+  webhookId     String
+  event         String
+  payload       String
+  status        String    @default("pending")
+  attempts      Int       @default(0)
+  responseCode  Int?
+  lastAttemptAt DateTime?
+  createdAt     DateTime  @default(now())
+
+  webhook Webhook @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+
+  @@index([webhookId])
+}
